@@ -1,6 +1,7 @@
 package namespaces
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -36,6 +37,13 @@ func DeleteImage(root, namespace, hash string) (ImageResult, error) {
 // that does not exist returns status "missing"; a retry after a failure
 // deletes what is left.
 func (s Storage) DeleteImage(namespace, hash string) (ImageResult, error) {
+	return s.DeleteImageContext(context.Background(), namespace, hash)
+}
+
+// DeleteImageContext is DeleteImage. It waits for the requests in the
+// namespace at most until ctx is done or WriteLockTimeout, then returns
+// ErrLockTimeout.
+func (s Storage) DeleteImageContext(ctx context.Context, namespace, hash string) (ImageResult, error) {
 	nsDir, err := dir(s.Root, namespace)
 	if err != nil {
 		return ImageResult{}, err
@@ -46,7 +54,10 @@ func (s Storage) DeleteImage(namespace, hash string) (ImageResult, error) {
 	}
 	imgDir := filepath.Join(append([]string{nsDir}, parts...)...)
 
-	unlock := lock(namespace, true)
+	unlock, err := writeLock(ctx, namespace)
+	if err != nil {
+		return ImageResult{}, err
+	}
 	defer unlock()
 
 	var keys []string

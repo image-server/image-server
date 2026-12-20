@@ -1,79 +1,134 @@
 package namespaces
 
-import "sync"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
 
 // Requests that write into a namespace hold its read lock; renames and
 // deletes take the write lock. They wait for in-flight work, so a variant
 // being generated cannot recreate the old directory.
+//
+// A writer that waits does not block new readers: it takes the lock only
+// when no reader holds it, and gives up after WriteLockTimeout with
+// ErrLockTimeout. A request that never ends therefore costs a rename or
+// delete a timeout, never the whole namespace.
 var (
 	locksMu sync.Mutex
 	locks   = map[string]*namespaceLock{}
 )
 
-type namespaceLock struct {
-	sync.RWMutex
-	refs int
+// WriteLockTimeout bounds how long a rename or delete waits for the requests
+// and background uploads in a namespace
+var WriteLockTimeout = 10 * time.Second
 
+// ErrLockTimeout is returned when a rename or delete cannot get the
+// namespace before its deadline: requests in it are still running. Nothing
+// was changed; retry later.
+var ErrLockTimeout = errors.New("namespace is busy")
+
+type namespaceLock struct {
+	refs int // guarded by locksMu
+
+	mu      sync.Mutex
+	readers int
 	// Background uploads started by requests that held the read lock
-	uploadsMu sync.Mutex
-	uploads   int
-	idle      *sync.Cond
+	uploads int
+	writer  bool
+	// changed is closed and replaced whenever the lock may be free
+	changed chan struct{}
 }
 
 // ReadLock keeps namespace from being renamed or deleted until the returned
 // func is called
 func ReadLock(namespace string) func() {
-	return lock(namespace, false)
+	l := acquire(namespace)
+	l.mu.Lock()
+	for l.writer {
+		changed := l.changed
+		l.mu.Unlock()
+		<-changed
+		l.mu.Lock()
+	}
+	l.readers++
+	l.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			l.readers--
+			l.notifyLocked()
+			l.mu.Unlock()
+			release(namespace, l)
+		})
+	}
 }
 
 // TrackUpload registers a background upload into namespace, started while
-// holding its read lock. Renames and deletes wait for it after taking the
-// write lock, so the upload cannot recreate the old namespace afterwards.
-// Call the returned func when the upload is done.
+// holding its read lock. Renames and deletes wait for it, so the upload
+// cannot recreate the old namespace afterwards. Call the returned func when
+// the upload is done.
 func TrackUpload(namespace string) func() {
 	l := acquire(namespace)
-	l.uploadsMu.Lock()
+	l.mu.Lock()
 	l.uploads++
-	l.uploadsMu.Unlock()
+	l.mu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			l.uploadsMu.Lock()
+			l.mu.Lock()
 			l.uploads--
-			if l.uploads == 0 {
-				l.idle.Broadcast()
-			}
-			l.uploadsMu.Unlock()
+			l.notifyLocked()
+			l.mu.Unlock()
 			release(namespace, l)
 		})
 	}
 }
 
-func lock(namespace string, write bool) func() {
+// writeLock waits until no request or background upload is in namespace,
+// then holds it until the returned func is called. It gives up with
+// ErrLockTimeout when ctx is done or after WriteLockTimeout, holding nothing.
+func writeLock(ctx context.Context, namespace string) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, WriteLockTimeout)
+	defer cancel()
+
 	l := acquire(namespace)
-	if write {
-		l.Lock()
-		l.uploadsMu.Lock()
-		for l.uploads > 0 {
-			l.idle.Wait()
+	l.mu.Lock()
+	for l.writer || l.readers > 0 || l.uploads > 0 {
+		changed := l.changed
+		l.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			release(namespace, l)
+			return nil, fmt.Errorf("%w: %s: %w", ErrLockTimeout, namespace, ctx.Err())
 		}
-		l.uploadsMu.Unlock()
-	} else {
-		l.RLock()
+		l.mu.Lock()
 	}
+	l.writer = true
+	l.mu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			if write {
-				l.Unlock()
-			} else {
-				l.RUnlock()
-			}
+			l.mu.Lock()
+			l.writer = false
+			l.notifyLocked()
+			l.mu.Unlock()
 			release(namespace, l)
 		})
-	}
+	}, nil
+}
+
+// notifyLocked wakes everyone waiting for the lock; l.mu must be held
+func (l *namespaceLock) notifyLocked() {
+	close(l.changed)
+	l.changed = make(chan struct{})
 }
 
 func acquire(namespace string) *namespaceLock {
@@ -81,8 +136,7 @@ func acquire(namespace string) *namespaceLock {
 	defer locksMu.Unlock()
 	l, ok := locks[namespace]
 	if !ok {
-		l = &namespaceLock{}
-		l.idle = sync.NewCond(&l.uploadsMu)
+		l = &namespaceLock{changed: make(chan struct{})}
 		locks[namespace] = l
 	}
 	l.refs++

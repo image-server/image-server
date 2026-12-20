@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"github.com/image-server/image-server/core/signature"
 	"github.com/image-server/image-server/fetcher"
 	"github.com/image-server/image-server/logger"
+	"github.com/image-server/image-server/namespaces"
 	"github.com/image-server/image-server/paths"
 	"github.com/image-server/image-server/server"
 	. "github.com/image-server/image-server/test"
@@ -172,7 +174,7 @@ func TestDeleteImageInvalidNamespace(t *testing.T) {
 // bucketStore reads files from a bucket, as with --s3_reads
 type bucketStore struct{ b *bucket }
 
-func (s bucketStore) Download(key, destination string) error {
+func (s bucketStore) Download(_ context.Context, key, destination string) error {
 	data, found, _ := s.b.GetBytes(key)
 	if !found {
 		return errors.New("not found")
@@ -253,4 +255,54 @@ func TestSignatureMiddlewareSkipsDeleteImage(t *testing.T) {
 			t.Errorf("%s %s: next called=%v, want %v", c.method, c.path, called, c.skipped)
 		}
 	}
+}
+
+// A request that keeps the namespace makes admin routes answer 503 with
+// Retry-After, change nothing, and leave the namespace usable
+func TestNamespaceAdminBusyNamespace(t *testing.T) {
+	router, sc := imageAdminServer(t)
+	compiled, err := namespaces.CompileDeletePattern(`test_[a-z]+`)
+	Ok(t, err)
+	sc.NamespaceAdmin.DeletePattern = compiled
+	events := recordAdminMetricsQuietly(t)
+	prev := namespaces.WriteLockTimeout
+	namespaces.WriteLockTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { namespaces.WriteLockTimeout = prev })
+
+	stuck := namespaces.ReadLock("test_namespace")
+	defer stuck()
+
+	for _, req := range []struct{ method, path, event string }{
+		{"DELETE", imagePath, "delete_image busy "},
+		{"DELETE", "/test_namespace", "delete busy "},
+		{"POST", "/test_namespace/rename/archive_ab12", "rename busy "},
+	} {
+		r := serve(router, req.method, signed(req.method, req.path, adminSecret))
+		Equals(t, http.StatusServiceUnavailable, r.Code)
+		Equals(t, "30", r.Header().Get("Retry-After"))
+		Matches(t, "namespace is busy", r.Body.String())
+		Equals(t, req.event, nextEvent(t, events))
+	}
+	Equals(t, true, imageExists(sc))
+	// Variants are still served while the namespace is busy
+	Equals(t, http.StatusOK, getCrop(router, "w50.jpg").Code)
+}
+
+// The admin routes stop waiting when the caller goes away
+func TestDeleteImageStopsWithRequestContext(t *testing.T) {
+	router, sc := imageAdminServer(t)
+	events := recordAdminMetricsQuietly(t)
+	stuck := namespaces.ReadLock("test_namespace")
+	defer stuck()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	request, _ := http.NewRequestWithContext(ctx, "DELETE", signed("DELETE", imagePath, adminSecret), nil)
+	response := httptest.NewRecorder()
+	start := time.Now()
+	router.ServeHTTP(response, request)
+	Assert(t, time.Since(start) < 5*time.Second, "waited for the write lock timeout, not the request")
+	Equals(t, http.StatusServiceUnavailable, response.Code)
+	Equals(t, "delete_image busy ", nextEvent(t, events))
+	Equals(t, true, imageExists(sc))
 }

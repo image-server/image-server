@@ -84,7 +84,7 @@ func RenameNamespaceHandler(w http.ResponseWriter, req *http.Request, sc *core.S
 		return
 	}
 
-	status, err := namespaceStorage(sc).Rename(from, to)
+	status, err := namespaceStorage(sc).RenameContext(req.Context(), from, to)
 	if errors.Is(err, namespaces.ErrInvalidName) {
 		rejectNamespaceAdmin(w, req, "rename", rejectInvalidName, http.StatusBadRequest, err)
 		return
@@ -100,9 +100,9 @@ func RenameNamespaceHandler(w http.ResponseWriter, req *http.Request, sc *core.S
 		return
 	}
 	if err != nil {
-		go logger.NamespaceAdmin("rename", "error", "")
+		go logger.NamespaceAdmin("rename", errorOutcome(err), "")
 		log.Printf("Rename failed from=%s to=%s request_id=%q: %v", from, to, requestID, err)
-		errorHandlerJSON(err, w, namespaceAdminErrorStatus(err))
+		namespaceAdminError(w, err)
 		return
 	}
 
@@ -131,16 +131,16 @@ func DeleteNamespaceHandler(w http.ResponseWriter, req *http.Request, sc *core.S
 		return
 	}
 
-	result, err := namespaceStorage(sc).Delete(namespace)
+	result, err := namespaceStorage(sc).DeleteContext(req.Context(), namespace)
 	if errors.Is(err, namespaces.ErrInvalidName) {
 		rejectNamespaceAdmin(w, req, "delete", rejectInvalidName, http.StatusBadRequest, err)
 		return
 	}
 	requestID := requestID(req)
 	if err != nil {
-		go logger.NamespaceAdmin("delete", "error", "")
+		go logger.NamespaceAdmin("delete", errorOutcome(err), "")
 		log.Printf("Delete failed namespace=%s request_id=%q: %v", namespace, requestID, err)
-		errorHandlerJSON(err, w, namespaceAdminErrorStatus(err))
+		namespaceAdminError(w, err)
 		return
 	}
 
@@ -172,16 +172,16 @@ func DeleteImageHandler(w http.ResponseWriter, req *http.Request, sc *core.Serve
 		return
 	}
 
-	result, err := namespaceStorage(sc).DeleteImage(namespace, hash)
+	result, err := namespaceStorage(sc).DeleteImageContext(req.Context(), namespace, hash)
 	if errors.Is(err, namespaces.ErrInvalidName) || errors.Is(err, namespaces.ErrInvalidHash) {
 		rejectNamespaceAdmin(w, req, "delete_image", rejectInvalidName, http.StatusBadRequest, err)
 		return
 	}
 	requestID := requestID(req)
 	if err != nil {
-		go logger.NamespaceAdmin("delete_image", "error", "")
+		go logger.NamespaceAdmin("delete_image", errorOutcome(err), "")
 		log.Printf("Delete image failed namespace=%s hash=%s request_id=%q: %v", namespace, hash, requestID, err)
-		errorHandlerJSON(err, w, namespaceAdminErrorStatus(err))
+		namespaceAdminError(w, err)
 		return
 	}
 
@@ -282,8 +282,33 @@ func recordRejection(req *http.Request, op, reason string) {
 		op, reason, req.Method, req.URL.Path, mux.Vars(req)["namespace"], requestID(req), req.RemoteAddr, req.Header.Get("X-Forwarded-For"))
 }
 
+// lockRetryAfter is the Retry-After, in seconds, of a 503 for a busy
+// namespace
+const lockRetryAfter = "30"
+
+// namespaceAdminError writes err with its status. A namespace that stayed
+// busy is 503 with Retry-After: nothing was changed, the caller retries.
+func namespaceAdminError(w http.ResponseWriter, err error) {
+	status := namespaceAdminErrorStatus(err)
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", lockRetryAfter)
+	}
+	errorHandlerJSON(err, w, status)
+}
+
+// errorOutcome is the metric outcome of a failed admin request: "busy" when
+// the namespace stayed busy, else "error"
+func errorOutcome(err error) string {
+	if errors.Is(err, namespaces.ErrLockTimeout) {
+		return "busy"
+	}
+	return "error"
+}
+
 func namespaceAdminErrorStatus(err error) int {
 	switch {
+	case errors.Is(err, namespaces.ErrLockTimeout):
+		return http.StatusServiceUnavailable
 	case errors.Is(err, namespaces.ErrInvalidName), errors.Is(err, namespaces.ErrInvalidHash):
 		return http.StatusBadRequest
 	case errors.Is(err, namespaces.ErrExists):

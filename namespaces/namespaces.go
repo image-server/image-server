@@ -3,6 +3,7 @@
 package namespaces
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -43,6 +44,12 @@ func Delete(root, namespace string) (Result, error) {
 // existing target is ErrExists. With remote storage, an interrupted rename
 // is finished by retrying it.
 func (s Storage) Rename(from, to string) (string, error) {
+	return s.RenameContext(context.Background(), from, to)
+}
+
+// RenameContext is Rename. It waits for the requests in both namespaces at
+// most until ctx is done or WriteLockTimeout, then returns ErrLockTimeout.
+func (s Storage) RenameContext(ctx context.Context, from, to string) (string, error) {
 	root := s.Root
 	fromDir, err := dir(root, from)
 	if err != nil {
@@ -61,9 +68,15 @@ func (s Storage) Rename(from, to string) (string, error) {
 	if second < first {
 		first, second = second, first
 	}
-	unlockFirst := lock(first, true)
+	unlockFirst, err := writeLock(ctx, first)
+	if err != nil {
+		return "", err
+	}
 	defer unlockFirst()
-	unlockSecond := lock(second, true)
+	unlockSecond, err := writeLock(ctx, second)
+	if err != nil {
+		return "", err
+	}
 	defer unlockSecond()
 
 	if s.Remote != nil {
@@ -101,11 +114,20 @@ func (s Storage) Rename(from, to string) (string, error) {
 // Delete removes a namespace with every image in it. Deleting a namespace
 // that does not exist returns status "missing".
 func (s Storage) Delete(namespace string) (Result, error) {
+	return s.DeleteContext(context.Background(), namespace)
+}
+
+// DeleteContext is Delete. It waits for the requests in the namespace at
+// most until ctx is done or WriteLockTimeout, then returns ErrLockTimeout.
+func (s Storage) DeleteContext(ctx context.Context, namespace string) (Result, error) {
 	nsDir, err := dir(s.Root, namespace)
 	if err != nil {
 		return Result{}, err
 	}
-	unlock := lock(namespace, true)
+	unlock, err := writeLock(ctx, namespace)
+	if err != nil {
+		return Result{}, err
+	}
 	defer unlock()
 
 	if s.Remote != nil {

@@ -84,9 +84,10 @@ func (u *Uploader) Upload(source string, destination string, contType string) er
 
 // Download writes the object at key to destination, using the client's
 // credentials. It returns ErrNotFound when the key does not exist. The file
-// appears complete or not at all.
-func (u *Uploader) Download(key string, destination string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), uploadTimeout)
+// appears complete or not at all. It stops when ctx is done, and after
+// uploadTimeout at the latest.
+func (u *Uploader) Download(ctx context.Context, key string, destination string) error {
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
 	defer cancel()
 
 	out, err := svc.GetObject(ctx, &s3.GetObjectInput{
