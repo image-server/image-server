@@ -92,6 +92,9 @@ func TestRenameWaitHoldsNeitherNamespace(t *testing.T) {
 	image(t, root, "a")
 	stuck := ReadLock("b")
 	defer stuck()
+	// a is busy for most of the timeout too: separate deadlines per
+	// namespace would wait about 1.75 s
+	time.AfterFunc(750*time.Millisecond, ReadLock("a"))
 
 	errc := make(chan error, 1)
 	start := time.Now()
