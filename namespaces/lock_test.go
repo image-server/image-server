@@ -37,7 +37,7 @@ func lockCount() int {
 // A request that never releases the namespace makes the writer time out;
 // it does not block new requests, neither while the writer waits nor after
 func TestWriteLockTimeoutDoesNotBlockReaders(t *testing.T) {
-	shortWriteLockTimeout(t, 200*time.Millisecond)
+	shortWriteLockTimeout(t, time.Second)
 	stuck := ReadLock("a")
 
 	errc := make(chan error, 1)
@@ -47,7 +47,13 @@ func TestWriteLockTimeoutDoesNotBlockReaders(t *testing.T) {
 	}()
 
 	time.Sleep(50 * time.Millisecond) // the writer is waiting
-	readLockWithin(t, "a", time.Second)()
+	// Well inside the writer's timeout
+	readLockWithin(t, "a", 100*time.Millisecond)()
+	select {
+	case err := <-errc:
+		t.Fatalf("writer returned before its timeout: %v", err)
+	default:
+	}
 
 	err := <-errc
 	if !errors.Is(err, ErrLockTimeout) || !errors.Is(err, context.DeadlineExceeded) {
@@ -63,6 +69,44 @@ func TestWriteLockTimeoutDoesNotBlockReaders(t *testing.T) {
 	unlock()
 	if n := lockCount(); n != 0 {
 		t.Fatalf("%d locks left", n)
+	}
+}
+
+// A done context never takes the lock, also a free one
+func TestWriteLockDoneContextOnFreeLock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := writeLock(ctx, "a"); !errors.Is(err, ErrLockTimeout) {
+		t.Fatalf("got %v, want ErrLockTimeout", err)
+	}
+	if n := lockCount(); n != 0 {
+		t.Fatalf("%d locks left", n)
+	}
+}
+
+// A rename waiting for a busy target holds nothing: the source stays
+// usable, and the timeout covers both namespaces together
+func TestRenameWaitHoldsNeitherNamespace(t *testing.T) {
+	shortWriteLockTimeout(t, time.Second)
+	root := t.TempDir()
+	image(t, root, "a")
+	stuck := ReadLock("b")
+	defer stuck()
+
+	errc := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := Rename(root, "a", "b")
+		errc <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	readLockWithin(t, "a", 100*time.Millisecond)()
+
+	if err := <-errc; !errors.Is(err, ErrLockTimeout) {
+		t.Fatalf("got %v, want ErrLockTimeout", err)
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("rename waited %s, more than one timeout", d)
 	}
 }
 

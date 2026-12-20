@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -90,37 +92,77 @@ func TrackUpload(namespace string) func() {
 	}
 }
 
-// writeLock waits until no request or background upload is in namespace,
-// then holds it until the returned func is called. It gives up with
+// writeLock waits until no request or background upload is in any of the
+// namespaces, then holds them all until the returned func is called. It
+// takes them together and holds none while it waits. It gives up with
 // ErrLockTimeout when ctx is done or after WriteLockTimeout, holding nothing.
-func writeLock(ctx context.Context, namespace string) (func(), error) {
+func writeLock(ctx context.Context, names ...string) (func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, WriteLockTimeout)
 	defer cancel()
 
-	l := acquire(namespace)
-	l.mu.Lock()
-	for l.writer || l.readers > 0 || l.uploads > 0 {
-		changed := l.changed
-		l.mu.Unlock()
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			release(namespace, l)
-			return nil, fmt.Errorf("%w: %s: %w", ErrLockTimeout, namespace, ctx.Err())
-		}
-		l.mu.Lock()
+	// Name order, so two writers cannot deadlock on the l.mu of each other
+	names = append([]string(nil), names...)
+	sort.Strings(names)
+	ls := make([]*namespaceLock, len(names))
+	for i, n := range names {
+		ls[i] = acquire(n)
 	}
-	l.writer = true
-	l.mu.Unlock()
+	releaseAll := func() {
+		for i, l := range ls {
+			release(names[i], l)
+		}
+	}
+
+	for {
+		for _, l := range ls {
+			l.mu.Lock()
+		}
+		var busy *namespaceLock
+		for _, l := range ls {
+			if l.writer || l.readers > 0 || l.uploads > 0 {
+				busy = l
+				break
+			}
+		}
+		// A done context never takes the lock, even a free one
+		err := ctx.Err()
+		if busy == nil && err == nil {
+			for _, l := range ls {
+				l.writer = true
+				l.mu.Unlock()
+			}
+			break
+		}
+		var changed chan struct{}
+		if busy != nil {
+			changed = busy.changed
+		}
+		for _, l := range ls {
+			l.mu.Unlock()
+		}
+		if err == nil {
+			// Wait for the busy one to change, then look at all again
+			select {
+			case <-changed:
+				continue
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		releaseAll()
+		return nil, fmt.Errorf("%w: %s: %w", ErrLockTimeout, strings.Join(names, ", "), err)
+	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			l.mu.Lock()
-			l.writer = false
-			l.notifyLocked()
-			l.mu.Unlock()
-			release(namespace, l)
+			for _, l := range ls {
+				l.mu.Lock()
+				l.writer = false
+				l.notifyLocked()
+				l.mu.Unlock()
+			}
+			releaseAll()
 		})
 	}, nil
 }

@@ -20,6 +20,7 @@ var transport *http.Transport
 func init() {
 	transport = &http.Transport{
 		ResponseHeaderTimeout: 10 * time.Second, // Timeout waiting for header
+		TLSHandshakeTimeout:   10 * time.Second,
 		Dial: (&net.Dialer{
 			Timeout: 10 * time.Second, // Connection timeout
 			// KeepAlive: 0, // Disable connection keepalive for fetcher transport

@@ -146,6 +146,7 @@ func TestDownloadTimeout(t *testing.T) {
 	Equals(t, 0, len(downloads))
 	mu.Unlock()
 
+	DownloadTimeout = prev
 	close(store.release)
 	downloaded, err := NewRemoteFetcher("", "k", dest).Fetch()
 	Ok(t, err)

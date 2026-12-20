@@ -63,21 +63,13 @@ func (s Storage) RenameContext(ctx context.Context, from, to string) (string, er
 		return "", fmt.Errorf("%w: the new name is the same as the old one", ErrInvalidName)
 	}
 
-	// Always lock in name order, so two renames cannot deadlock
-	first, second := from, to
-	if second < first {
-		first, second = second, first
-	}
-	unlockFirst, err := writeLock(ctx, first)
+	// Both at once: a rename never holds one namespace while it waits
+	// for the other
+	unlock, err := writeLock(ctx, from, to)
 	if err != nil {
 		return "", err
 	}
-	defer unlockFirst()
-	unlockSecond, err := writeLock(ctx, second)
-	if err != nil {
-		return "", err
-	}
-	defer unlockSecond()
+	defer unlock()
 
 	if s.Remote != nil {
 		return s.renameRemote(from, to, fromDir, toDir)
