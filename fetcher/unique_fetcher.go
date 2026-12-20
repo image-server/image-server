@@ -1,7 +1,9 @@
 package fetcher
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -21,7 +23,8 @@ type UniqueFetcher struct {
 
 // RemoteStore reads files from remote storage with credentials
 type RemoteStore interface {
-	Download(key string, destination string) error
+	// Download stops when ctx is done
+	Download(ctx context.Context, key string, destination string) error
 }
 
 // Store, when set, is where files missing locally are read from, by key.
@@ -43,8 +46,22 @@ func NewRemoteFetcher(url string, key string, destination string) *UniqueFetcher
 }
 
 // Fetch returns a boolean to denote if the image was downloaded.
-// This value is false when the image is already present in the filesystem
+// This value is false when the image is already present in the filesystem.
+// It waits at most WaitTimeout.
 func (f *UniqueFetcher) Fetch() (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), WaitTimeout)
+	defer cancel()
+	return f.FetchContext(ctx)
+}
+
+// FetchContext is Fetch, but stops waiting when ctx is done. The download
+// itself goes on for the other requests that wait for it; DownloadTimeout
+// bounds it.
+//
+// Even if simultaneous calls request the same image, only the first one
+// downloads it; the others wait for its result. Only the request that
+// started the download gets downloaded true.
+func (f *UniqueFetcher) FetchContext(ctx context.Context) (bool, error) {
 	// No remote store: only a local copy can satisfy the request. Checked
 	// before the dedupe map, which is keyed by source URL.
 	if f.Source == "" {
@@ -53,72 +70,57 @@ func (f *UniqueFetcher) Fetch() (bool, error) {
 		}
 		return false, nil
 	}
-	c := make(chan FetchResult)
-	go f.uniqueFetch(c)
-	r := <-c
-	return r.Downloaded, r.Error
-}
-
-// Even if simultaneous calls request the same image, only the first one will download
-// the image, and will then notify all requesters. The channel returns an error object
-func (f *UniqueFetcher) uniqueFetch(c chan FetchResult) {
-	url := f.Source
-	destination := f.Destination
-	var err error
 
 	mu.Lock()
-	_, present := ImageDownloads[url]
-	if present {
-		ImageDownloads[url] = append(ImageDownloads[url], c)
-		mu.Unlock()
+	d, joined := downloads[f.Source]
+	if !joined {
+		d = &download{done: make(chan struct{})}
+		downloads[f.Source] = d
+		go f.run(d)
 	} else {
-		ImageDownloads[url] = []chan FetchResult{c}
-		mu.Unlock()
+		d.waiters++
+	}
+	mu.Unlock()
 
-		defer func() {
-			mu.Lock()
-			delete(ImageDownloads, url)
-			mu.Unlock()
-		}()
-
-		// only copy image if does not exist
-		if _, err = os.Stat(destination); os.IsNotExist(err) {
-			dir := filepath.Dir(destination)
-			os.MkdirAll(dir, 0700)
-
-			if f.key != "" {
-				err = Store.Download(f.key, destination)
-			} else {
-				fetcher := &httpFetcher.Fetcher{}
-				err = fetcher.Fetch(url, destination)
-			}
-		}
-
-		mu.Lock()
-		if err == nil {
-			log.Printf("Notifying download complete for path %s", destination)
-			f.notifyDownloadComplete(url)
-		} else {
-			log.Printf("Unable to download image %s", err)
-			f.notifyDownloadFailed(url, err)
-		}
-		mu.Unlock()
+	select {
+	case <-d.done:
+		return !joined && d.err == nil, d.err
+	case <-ctx.Done():
+		return false, fmt.Errorf("waiting for download of %s: %w", f.Destination, ctx.Err())
 	}
 }
 
-func (f *UniqueFetcher) notifyDownloadComplete(url string) {
-	for i, cc := range ImageDownloads[url] {
-		downloaded := i == 0
-		fr := FetchResult{nil, nil, downloaded}
-		cc <- fr
-		close(cc)
+// run downloads the file, then removes the entry and wakes every waiter in
+// one step: a request that finds the entry always sees done closed later,
+// and a request after it starts a new download.
+func (f *UniqueFetcher) run(d *download) {
+	ctx, cancel := context.WithTimeout(context.Background(), DownloadTimeout)
+	defer cancel()
+	err := f.download(ctx)
+	if err == nil {
+		log.Printf("Notifying download complete for path %s", f.Destination)
+	} else {
+		log.Printf("Unable to download image %s", err)
 	}
+
+	mu.Lock()
+	delete(downloads, f.Source)
+	d.err = err
+	close(d.done)
+	mu.Unlock()
 }
 
-func (f *UniqueFetcher) notifyDownloadFailed(url string, err error) {
-	for _, cc := range ImageDownloads[url] {
-		fr := FetchResult{err, nil, false}
-		cc <- fr
-		close(cc)
+// download copies the file to Destination when it is not there yet
+func (f *UniqueFetcher) download(ctx context.Context) error {
+	_, err := os.Stat(f.Destination)
+	if !os.IsNotExist(err) {
+		return err
 	}
+	os.MkdirAll(filepath.Dir(f.Destination), 0700)
+
+	if f.key != "" {
+		return Store.Download(ctx, f.key, f.Destination)
+	}
+	fetcher := &httpFetcher.Fetcher{}
+	return fetcher.FetchContext(ctx, f.Source, f.Destination)
 }

@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -34,12 +35,12 @@ func TestStoreUploadListDownload(t *testing.T) {
 		Equals(t, "image/heic", aws.ToString(store.Head(t, "base/ns/abc/def/original").ContentType))
 
 		dest := filepath.Join(t.TempDir(), "original")
-		Ok(t, u.Download("base/ns/abc/def/original", dest))
+		Ok(t, u.Download(context.Background(), "base/ns/abc/def/original", dest))
 		data, err := os.ReadFile(dest)
 		Ok(t, err)
 		Equals(t, "original bytes", string(data))
 
-		err = u.Download("base/ns/abc/def/w999.jpg", filepath.Join(t.TempDir(), "w999.jpg"))
+		err = u.Download(context.Background(), "base/ns/abc/def/w999.jpg", filepath.Join(t.TempDir(), "w999.jpg"))
 		Assert(t, errors.Is(err, ErrNotFound), "got %v, want ErrNotFound", err)
 	}
 }

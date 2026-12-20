@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -175,7 +176,7 @@ func TestDownloadWritesObject(t *testing.T) {
 	})
 
 	dest := filepath.Join(t.TempDir(), "ns", "abc", "original")
-	Ok(t, (&Uploader{}).Download("ns/abc/original", dest))
+	Ok(t, (&Uploader{}).Download(context.Background(), "ns/abc/original", dest))
 	Equals(t, http.MethodGet, got.Method)
 	Equals(t, "/test-bucket/ns/abc/original", got.URL.Path)
 	Assert(t, strings.Contains(got.Header.Get("Authorization"), "AWS4-HMAC-SHA256"), "read is not signed")
@@ -192,7 +193,7 @@ func TestDownloadMissingKey(t *testing.T) {
 	})
 
 	dir := t.TempDir()
-	err := (&Uploader{}).Download("ns/abc/w100.jpg", filepath.Join(dir, "w100.jpg"))
+	err := (&Uploader{}).Download(context.Background(), "ns/abc/w100.jpg", filepath.Join(dir, "w100.jpg"))
 	Assert(t, errors.Is(err, ErrNotFound), "got %v, want ErrNotFound", err)
 	entries, _ := os.ReadDir(dir)
 	Equals(t, 0, len(entries))
@@ -206,7 +207,7 @@ func TestDownloadLeavesNoPartialFile(t *testing.T) {
 	})
 
 	dir := t.TempDir()
-	err := (&Uploader{}).Download("k", filepath.Join(dir, "original"))
+	err := (&Uploader{}).Download(context.Background(), "k", filepath.Join(dir, "original"))
 	Assert(t, err != nil, "expected an error for a truncated body")
 	entries, _ := os.ReadDir(dir)
 	Equals(t, 0, len(entries))

@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -35,6 +36,11 @@ func init() {
 // When err is nil, resp always contains a non-nil resp.Body.
 // Caller should close resp.Body when done reading from it.
 func (c *Client) Get(urlStr string) (resp *http.Response, err error) {
+	return c.GetContext(context.Background(), urlStr)
+}
+
+// GetContext is Get with a context: the request stops when ctx is done
+func (c *Client) GetContext(ctx context.Context, urlStr string) (resp *http.Response, err error) {
 	u, err := url.Parse(urlStr)
 	if err != nil {
 		return nil, err
@@ -55,5 +61,5 @@ func (c *Client) Get(urlStr string) (resp *http.Response, err error) {
 		Host:       u.Host,
 	}
 
-	return c.Do(req)
+	return c.Do(req.WithContext(ctx))
 }

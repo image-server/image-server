@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"net/http"
@@ -27,7 +28,7 @@ type fakeStore struct {
 	reads []string
 }
 
-func (s *fakeStore) Download(key, destination string) error {
+func (s *fakeStore) Download(_ context.Context, key, destination string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads = append(s.reads, key)

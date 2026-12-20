@@ -1,11 +1,15 @@
 package http_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	httpFetcher "github.com/image-server/image-server/fetcher/http"
 
@@ -60,4 +64,28 @@ func TestURLEscaping(t *testing.T) {
 	err := f.Fetch(ts.URL+path, "valid")
 
 	Ok(t, err)
+}
+
+// A body that stops coming ends with the context, and leaves no file
+func TestFetchContextStopsSlowBody(t *testing.T) {
+	stop := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		fmt.Fprint(w, "first part of the image")
+		w.(http.Flusher).Flush()
+		select {
+		case <-stop:
+		case <-r.Context().Done():
+		}
+	}))
+	defer ts.Close()
+	defer close(stop)
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := (&httpFetcher.Fetcher{}).FetchContext(ctx, ts.URL, filepath.Join(dir, "original"))
+	Assert(t, errors.Is(err, context.DeadlineExceeded), "got %v, want DeadlineExceeded", err)
+	entries, _ := os.ReadDir(dir)
+	Equals(t, 0, len(entries))
 }
